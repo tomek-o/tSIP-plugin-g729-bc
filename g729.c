@@ -31,6 +31,7 @@ static void auenc_state_destructor(void *arg) {
 
 struct audec_state {
 	bcg729DecoderChannelContextStruct *dec;
+	unsigned int last_frames;	/* number of 10 ms frames in last received packet, used for PLC */
 };
 
 static void audec_state_destructor(void *arg) {
@@ -61,9 +62,9 @@ static int encode_update(struct auenc_state **aesp,
     if (!st)
         return ENOMEM;
      
-    st->enc = initBcg729EncoderChannel(0); 
+    st->enc = initBcg729EncoderChannel(0);
     if (!st->enc)
-        return ENOMEM;
+        err = ENOMEM;
 
 //out:
     if (err)
@@ -91,9 +92,10 @@ static int decode_update(struct audec_state **adsp,
     if (!st)
         return ENOMEM;
 
+    st->last_frames = 0;
     st->dec = initBcg729DecoderChannel();
     if (!st->dec)
-        return ENOMEM;
+        err = ENOMEM;
 
 //out:
     if (err)
@@ -106,11 +108,16 @@ static int decode_update(struct audec_state **adsp,
 
 static int encode(struct auenc_state *st, uint8_t *buf, size_t *len,
                   const int16_t *sampv, size_t sampc) {
+    size_t total_len = 0;
+    if (!st || !buf || !len || !sampv)
+        return EINVAL;
     assert(sampc % 80 == 0);
-    int total_len = 0;
+    /* each 80 samples (10 ms) encode to 10 bytes, *len is buffer capacity */
+    if ((sampc / 80) * 10 > *len)
+        return ENOMEM;
     while (sampc >= 80) {
-		uint8_t frameSize = 0;
-		bcg729Encoder(st->enc, sampv, buf, &frameSize);		
+        uint8_t frameSize = 0;
+        bcg729Encoder(st->enc, sampv, buf, &frameSize);
         sampv += 80;
         sampc -= 80;
         buf += frameSize;
@@ -122,20 +129,44 @@ static int encode(struct auenc_state *st, uint8_t *buf, size_t *len,
 
 static int decode(struct audec_state *st, int16_t *sampv, size_t *sampc,
                   const uint8_t *buf, size_t len) {
-    if (!st || !sampv || !buf)
+    size_t total_sampc = 0;
+    if (!st || !sampv || !sampc || !buf)
         return EINVAL;
-    assert(len % 10 == 0);
-    int total_sampc = 0;
-    while (len >= 10) {		
-		uint8_t isSID = 0;
-        bcg729Decoder(st->dec, buf, 10, 0, isSID, 0, sampv);			
+    /* Each 10-byte frame decodes to 80 samples; never write more than *sampc
+       (output buffer capacity) samples, whatever the received payload size is
+       (oversized RTP payload would overflow buffer otherwise).
+       Trailing bytes that do not form full frame (e.g. 2-byte G.729 Annex B
+       SID frame) are ignored. */
+    while (len >= 10 && total_sampc + 80 <= *sampc) {
+        bcg729Decoder(st->dec, buf, 10, 0, 0, 0, sampv);
         buf += 10;
         len -= 10;
         sampv += 80;
         total_sampc += 80;
     }
+    if (total_sampc > 0)
+        st->last_frames = total_sampc / 80;
     *sampc = total_sampc;
 
+    return 0;
+}
+
+/* Packet loss concealment: called once when lost packet(s) are detected.
+   Generates frames using bcg729 frame erasure concealment, as many as were in
+   the last received packet (as opus module does), limited by *sampc capacity. */
+static int plc(struct audec_state *st, int16_t *sampv, size_t *sampc) {
+    size_t total_sampc = 0;
+    unsigned int frames;
+    if (!st || !sampv || !sampc)
+        return EINVAL;
+    frames = st->last_frames ? st->last_frames : 2;
+    while (frames > 0 && total_sampc + 80 <= *sampc) {
+        bcg729Decoder(st->dec, NULL, 0, 1, 0, 0, sampv);
+        sampv += 80;
+        total_sampc += 80;
+        frames--;
+    }
+    *sampc = total_sampc;
     return 0;
 }
 
@@ -143,7 +174,7 @@ static int decode(struct audec_state *st, int16_t *sampv, size_t *sampc,
 static struct aucodec g729 = {
     LE_INIT, "18", "G729", 8000, 1, NULL,
     encode_update, encode,
-    decode_update, decode, NULL,
+    decode_update, decode, plc,
     NULL, NULL
 };
 

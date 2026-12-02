@@ -1,0 +1,141 @@
+From 58e0270e67eb39168bd883601c97e605779d1de4 Mon Sep 17 00:00:00 2001
+From: mustafa-gokce <mustafagokce009@gmail.com>
+Date: Tue, 17 Nov 2026 09:03:02 +0300
+Subject: [PATCH 2/4] Scale down the excitation on an LP synthesis overflow as
+ the ITU code does
+
+The decoder saturated each output sample of the LP synthesis filter instead of the
+overflow handling of the ITU code (dec_ld8a.c: divide old_exc by 4 and filter again).
+The saturated samples are fed back into the filter, so a stationary input such as a
+steady tone can keep the decoder in a full-scale limit cycle: after one second of
+3300 Hz at -12 dBFS, a following 700 Hz tone at -12 dBFS was decoded at -45 dBFS
+under a clipped output (about 5700 of 8000 samples a second) for as long as it lasted.
+
+LPSynthesisFilter now reports a saturated sample; the decoder then shifts the whole
+excitation buffer right by 2 and filters the subframe again, in the active and the
+comfort noise path.
+
+decoderOverflowTest decodes the bitstream that 1.1.2 encodes from that input (1 s of
+3300 Hz, then 2 s of 700 Hz): before this change the second second of the tone is at
+-40.6 dBFS under 5756 clipped samples, with it at -12.6 dBFS with none. It is run by
+ctest (enable_testing) and by make check.
+---
+ src/LPSynthesisFilter.c | 14 +++++++++++---
+ src/LPSynthesisFilter.h |  5 ++++-
+ src/decoder.c           | 35 +++++++++++++++++++++++++++--------
+ 3 files changed, 42 insertions(+), 12 deletions(-)
+
+diff --git a/src/LPSynthesisFilter.c b/src/LPSynthesisFilter.c
+index 7ba4ef3..049abc6 100644
+--- a/src/LPSynthesisFilter.c
++++ b/src/LPSynthesisFilter.c
+@@ -29,11 +29,15 @@
+ /*      -(i/o) recontructedSpeech: 50 values in Q0                           */
+ /*             [-NB_LSP_COEFF, -1] of previous values as input               */
+ /*             [0, L_SUBFRAME[ as output                                     */
++/*    return value: 1 if an output sample had to be saturated on 16 bits,   */
++/*      the caller then scales the excitation down and filters again as the */
++/*      ITU code does, 0 otherwise                                           */
+ /*                                                                           */
+ /*****************************************************************************/
+-void LPSynthesisFilter (word16_t *excitationVector, word16_t *LPCoefficients, word16_t *reconstructedSpeech)
++uint8_t LPSynthesisFilter (word16_t *excitationVector, word16_t *LPCoefficients, word16_t *reconstructedSpeech)
+ {
+ 	int i;
++	uint8_t overflow = 0;
+ 	/* compute excitationVector[i] - Sum0-9(LPCoefficients[j]*reconstructedSpeech[i-j]) */
+ 	for (i=0; i<L_SUBFRAME; i++) {
+ 		word32_t acc = SSHL(excitationVector[i],12); /* acc get the first term of the sum, in Q12 (excitationVector is in Q0)*/
+@@ -41,7 +45,11 @@ void LPSynthesisFilter (word16_t *excitationVector, word16_t *LPCoefficients, wo
+ 		for (j=0; j<NB_LSP_COEFF; j++) {
+ 			acc = MSU16_16(acc, LPCoefficients[j], reconstructedSpeech[i-j-1]);
+ 		}
+-		reconstructedSpeech[i] = (word16_t)SATURATE(PSHR(acc, 12), MAXINT16); /* shift right acc to get it back in Q0 and check overflow on 16 bits */
++		acc = PSHR(acc, 12); /* shift right acc to get it back in Q0 */
++		if (acc > MAXINT16 || acc < -(MAXINT16+1)) { /* check overflow on 16 bits */
++			overflow = 1;
++		}
++		reconstructedSpeech[i] = (word16_t)SATURATE(acc, MAXINT16);
+ 	}
+-	return;
++	return overflow;
+ }
+diff --git a/src/LPSynthesisFilter.h b/src/LPSynthesisFilter.h
+index 1128b25..7b853b0 100644
+--- a/src/LPSynthesisFilter.h
++++ b/src/LPSynthesisFilter.h
+@@ -26,7 +26,10 @@
+ /*      -(i/o) recontructedSpeech: 50 values in Q0                           */
+ /*             [-NB_LSP_COEFF, -1] of previous values as input               */
+ /*             [0, L_SUBFRAME[ as output                                     */
++/*    return value: 1 if an output sample had to be saturated on 16 bits,   */
++/*      the caller then scales the excitation down and filters again as the */
++/*      ITU code does, 0 otherwise                                           */
+ /*                                                                           */
+ /*****************************************************************************/
+-void LPSynthesisFilter (word16_t *excitationVector, word16_t *LPCoefficients, word16_t *reconstructedSpeech);
++uint8_t LPSynthesisFilter (word16_t *excitationVector, word16_t *LPCoefficients, word16_t *reconstructedSpeech);
+ #endif /* ifndef LPSYNTHESISFILTER_H */
+diff --git a/src/decoder.c b/src/decoder.c
+index 868e176..03ab4e0 100644
+--- a/src/decoder.c
++++ b/src/decoder.c
+@@ -39,6 +39,21 @@
+ /* buffers allocation */
+ static const word16_t previousqLSPInitialValues[NB_LSP_COEFF] = {30000, 26000, 21000, 15000, 8000, 0, -8000,-15000,-21000,-26000}; /* in Q0.15 the initials values for the previous qLSP buffer */
+ 
++/*****************************************************************************/
++/* scaleDownExcitationVector : divide the past and current excitation by 4,  */
++/*    as the ITU code does when the LP synthesis filter overflowed           */
++/*    parameters:                                                            */
++/*      -(i/o) excitationVector: L_PAST_EXCITATION + L_FRAME values in Q0    */
++/*                                                                           */
++/*****************************************************************************/
++static void scaleDownExcitationVector(word16_t excitationVector[])
++{
++	int i;
++	for (i=0; i<L_PAST_EXCITATION + L_FRAME; i++) {
++		excitationVector[i] = SHR(excitationVector[i], 2);
++	}
++}
++
+ /*****************************************************************************/
+ /* initBcg729DecoderChannel : create context structure and initialise it     */
+ /*    return value :                                                         */
+@@ -181,10 +196,12 @@ void bcg729Decoder(bcg729DecoderChannelContextStruct *decoderChannelContext, con
+ 		for (subframeIndex=0; subframeIndex<L_FRAME; subframeIndex+=L_SUBFRAME) {
+ 			/* reconstruct speech using LP synthesis filter spec 4.1.6 eq77 */
+ 			/* excitationVector in Q0, LP in Q12, recontructedSpeech in Q0 -> +NB_LSP_COEFF on the index of this one because the first NB_LSP_COEFF elements store the previous frame filter output */
+-			LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
+-
+-			/* NOTE: ITU code check for overflow after LP Synthesis Filter computation and if it happened, divide excitation buffer by 2 and recompute the LP Synthesis Filter */
+-			/*	here, possible overflows are managed directly inside the Filter by saturation at MAXINT16 on each result */
++			if (LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) )) {
++				/* in case of overflow in the synthesis, as the ITU code does: scale down the whole excitation buffer by 4 and redo the synthesis */
++				/* saturating the output instead feeds the saturated samples back into the filter, which can then stay saturated for as long as the input is stationary */
++				scaleDownExcitationVector(decoderChannelContext->excitationVector);
++				LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
++			}
+ 
+ 			/* postFilter */
+ 			postFilter(decoderChannelContext, &(LP[LPCoefficientsIndex]), /* select the LP coefficients for this subframe, use last frame intPitchDelay */
+@@ -292,10 +309,12 @@ void bcg729Decoder(bcg729DecoderChannelContextStruct *decoderChannelContext, con
+ 
+ 		/* reconstruct speech using LP synthesis filter spec 4.1.6 eq77 */
+ 		/* excitationVector in Q0, LP in Q12, recontructedSpeech in Q0 -> +NB_LSP_COEFF on the index of this one because the first NB_LSP_COEFF elements store the previous frame filter output */
+-		LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
+-
+-		/* NOTE: ITU code check for overflow after LP Synthesis Filter computation and if it happened, divide excitation buffer by 2 and recompute the LP Synthesis Filter */
+-		/*	here, possible overflows are managed directly inside the Filter by saturation at MAXINT16 on each result */ 
++		if (LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) )) {
++			/* in case of overflow in the synthesis, as the ITU code does: scale down the whole excitation buffer by 4 and redo the synthesis */
++			/* saturating the output instead feeds the saturated samples back into the filter, which can then stay saturated for as long as the input is stationary */
++			scaleDownExcitationVector(decoderChannelContext->excitationVector);
++			LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
++		}
+ 
+ 		/* postFilter */
+ 		postFilter(decoderChannelContext, &(LP[LPCoefficientsIndex]), /* select the LP coefficients for this subframe */
+-- 
+2.43.0
+

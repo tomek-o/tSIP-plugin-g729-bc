@@ -106,7 +106,8 @@ void decodeGains (bcg729DecoderChannelContextStruct *decoderChannelContext, uint
 	fixedCodebookGainCorrectionFactor = ADD16(GACodebook[GA][1], GBCodebook[GB][1]); /* result in Q3.12 (range [0.185, 5.05])*/
 
 	/* compute fixedCodebookGain according to eq74 */
-	*fixedCodebookGain = (word16_t)PSHR(MULT16_32_Q12(fixedCodebookGainCorrectionFactor, predictedFixedCodebookGain), 15); /* Q11.16*Q3.12 -> Q14.16, shift by 15 to get a Q14.1 which fits on 16 bits */
+	/* tSIP local fix: product on 64 bits and result saturated on 16 bits instead of overflowing/wrapping (identical result when it fits) */
+	*fixedCodebookGain = (word16_t)SATURATE(((MULT32_32(fixedCodebookGainCorrectionFactor, predictedFixedCodebookGain)>>12) + 16384)>>15, MAXINT16); /* Q11.16*Q3.12 -> Q14.16, shift by 15 to get a Q14.1 which fits on 16 bits */
 	
 	/* use eq72 to compute current prediction error in order to update the previousGainPredictionError array */
 	computeGainPredictionError(fixedCodebookGainCorrectionFactor, decoderChannelContext->previousGainPredictionError);

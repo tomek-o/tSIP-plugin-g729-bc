@@ -52,16 +52,16 @@
 			<Add option="-DWIN32" />
 			<Add option="-D_WIN32" />
 			<Add option="-DBCG729_STATIC" />
-			<Add directory="../../../re/include" />
-			<Add directory="../../include" />
+			<Add directory="../tSIP/re/include" />
+			<Add directory="../tSIP/baresip/include" />
 			<Add directory="bcg729/include" />
 		</Compiler>
 		<Linker>
 			<Add option="-static" />
 		</Linker>
 		<ExtraCommands>
-			<Add after="cmd /c copy /Y $(TARGET_OUTPUT_FILE) D:\Dokumenty\_PROJEKTY\libre\tSIP\tSIP\Debug_Build\modules\g729.dll" />
-			<Add after="cmd /c copy /Y $(TARGET_OUTPUT_FILE) D:\Dokumenty\_PROJEKTY\libre\tSIP\tSIP\Release_Build\modules\g729.dll" />
+			<Add after="cmd /c copy_to_tsip.bat $(TARGET_OUTPUT_FILE)" />
+			<Mode after="always" />
 		</ExtraCommands>
 		<Unit filename="Log.cpp" />
 		<Unit filename="Log.h" />

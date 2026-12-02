@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
-#include <sys\timeb.h>
+#include <sys/timeb.h>
 #include "Log.h"
 
 extern void Log(char* txt);

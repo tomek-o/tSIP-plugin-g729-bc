@@ -51,8 +51,24 @@ void initGainQuantization(bcg729EncoderChannelContextStruct *encoderChannelConte
 /*      -(o) gainCodebookStage2 : GB parameter value (4 bits)                */
 /*                                                                           */
 /*****************************************************************************/
+/*****************************************************************************/
+/* tSIP local fix: fixedCodebookGain : gamma * predicted gain on 64 bits     */
+/*    predicted gain is kept on 32 bits (in Q4 it can exceed 16 bits, it was */
+/*    truncated, encoder and decoder then diverged), result in Q2 limited so */
+/*    that the quantized gain in Q1 fits 16 bits (saturated in decoder too)  */
+/*    identical to MULT16_16_Q14(gamma, predicted) when it does not overflow */
+/*****************************************************************************/
+static word32_t fixedCodebookGain(word16_t gamma, word32_t predictedFixedCodebookGain)
+{
+	word64_t gc = MULT32_32(gamma, predictedFixedCodebookGain)>>14; /* gamma in Q12, predicted gain in Q4 -> Q2 */
+	if (gc > 2*MAXINT16+1) {
+		gc = 2*MAXINT16+1;
+	}
+	return (word32_t)gc;
+}
+
 void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, word16_t targetSignal[], word16_t filteredAdaptativeCodebookVector[], word16_t convolvedFixedCodebookVector[], word16_t fixedCodebookVector[], word64_t xy64, word64_t yy64,
-					word16_t *quantizedAdaptativeCodebookGain, word16_t *quantizedFixedCodebookGain, uint16_t *gainCodebookStage1, uint16_t *gainCodebookStage2)
+					word16_t *quantizedAdaptativeCodebookGain, word16_t *quantizedFixedCodebookGain, uint16_t *gainCodebookStage1, uint16_t *gainCodebookStage2, uint8_t tamingFlag)
 {
 	int i,j;
 	word64_t xz64=0, yz64=0, zz64=0;
@@ -65,7 +81,7 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, 
 	uint16_t currentNormalization;
 	word32_t bestAdaptativeCodebookGain, bestFixedCodebookGain;
 	word64_t denominator;
-	word16_t predictedFixedCodebookGain;
+	word32_t predictedFixedCodebookGain; /* tSIP local fix: 32 bits */
 	uint16_t indexBaseGa=0;
 	uint16_t indexBaseGb=0;
 	uint16_t indexGa=0, indexGb=0;
@@ -170,13 +186,18 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, 
 		}
 	}
 
+	/* taming procedure of the ITU code: limit the pitch gain the preselection starts from */
+	if (tamingFlag == 1 && bestAdaptativeCodebookGain > O94_IN_Q9) {
+		bestAdaptativeCodebookGain = O94_IN_Q9;
+	}
+
 	/*** Compute the predicted gain as in spec 3.9.1 eq71 in Q6 ***/
-	predictedFixedCodebookGain = (word16_t)(SHR32(MACodeGainPrediction(encoderChannelContext->previousGainPredictionError, fixedCodebookVector), 12)); /* in Q16 -> Q4 range [3,1830] */
+	predictedFixedCodebookGain = (SHR32(MACodeGainPrediction(encoderChannelContext->previousGainPredictionError, fixedCodebookVector), 12)); /* in Q16 -> Q4 range [3,1830] */
 
 	/***  preselection spec 3.9.2 ***/
 	/* Note: spec just says to select the best 50% of each vector, ITU code go through magical constant computation to select the begining of a continuous range */
 	/* much more simple here : vector are ordened in growing order so just select 2 (4 for Gb) indexes before the first value to be superior to the best gain previously computed */
-	while (indexBaseGa<6 && bestFixedCodebookGain>(MULT16_16_Q14(GACodebook[indexBaseGa][1],predictedFixedCodebookGain))) { /* bestFixedCodebookGain> in Q2, GACodebook in Q12 *predictedFixedCodebookGain in Q4 -> Q16-14 */
+	while (indexBaseGa<6 && bestFixedCodebookGain>(fixedCodebookGain(GACodebook[indexBaseGa][1],predictedFixedCodebookGain))) { /* bestFixedCodebookGain> in Q2, GACodebook in Q12 *predictedFixedCodebookGain in Q4 -> Q16-14 */
 		indexBaseGa++;
 	}
 	if (indexBaseGa>0) indexBaseGa--;
@@ -199,14 +220,19 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, 
 			/* compute gamma->gc and gp */
 			word16_t gp =  ADD16(GACodebook[i+indexBaseGa][0], GBCodebook[j+indexBaseGb][0]); /* result in Q14 */
 			word16_t gamma =  ADD16(GACodebook[i+indexBaseGa][1], GBCodebook[j+indexBaseGb][1]); /* result in Q3.12 (range [0.185, 5.05])*/
-			word32_t gc = MULT16_16_Q14(gamma, predictedFixedCodebookGain); /* gamma in Q12, predictedFixedCodebookGain in Q4 -> Q16 -14 -> Q2 */
+			word32_t gc = fixedCodebookGain(gamma, predictedFixedCodebookGain); /* gamma in Q12, predictedFixedCodebookGain in Q4 -> Q16 -14 -> Q2 */
+
+			/* taming procedure of the ITU code: no pitch gain of 1 or more */
+			if (tamingFlag == 1 && gp >= O9999_IN_Q14) {
+				continue;
+			}
 			
 			/* compute E as in eq63 (first term excluded) */
 			word64_t acc = MULT32_32(MULT16_16(gp, gp), yy); /* acc = gp^2*yy  gp in Q14, yy in Q0 -> acc in Q28 */
-			acc = MAC64(acc, MULT16_16(gc, gc), zz); /* gc in Q2, zz in Q24 -> acc in Q28, note gc is on 32 bits but in a range making gc^2 fitting on 32 bits */
+			acc = MAC64(acc, MULT32_32(gc, gc), zz); /* gc in Q2, zz in Q24 -> acc in Q28; tSIP local fix: gc^2 on 64 bits */
 			acc = MAC64(acc, SHL32((word32_t)gp, 14), xy); /* gp in Q14 shifted to Q28, xy in Q0 -> acc in Q28 */
-			acc = MAC64(acc, SHL32(gc, 14), xz); /* gc in Q2 shifted to Q16, xz in Q12 -> acc in Q28 */
-			acc = MAC64(acc, MULT16_16(gp,gc), yz); /* gp in Q14, gc in Q2 yz in Q12 -> acc in Q28 */
+			acc = MAC64(acc, MULT32_32(gc, 16384), xz); /* tSIP local fix: on 64 bits */ /* gc in Q2 shifted to Q16, xz in Q12 -> acc in Q28 */
+			acc = MAC64(acc, MULT32_32(gp,gc), yz); /* tSIP local fix: on 64 bits */ /* gp in Q14, gc in Q2 yz in Q12 -> acc in Q28 */
 			
 			if (acc<distanceMin) {
 				distanceMin = acc;
@@ -216,6 +242,14 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, 
 				*quantizedFixedCodebookGain = (word16_t)SHR(gc, 1);
 			}
 		}
+	}
+
+	/* taming excluded every candidate: take the first preselected ones, as the ITU code does */
+	if (distanceMin == MAXINT64) {
+		indexGa = indexBaseGa;
+		indexGb = indexBaseGb;
+		*quantizedAdaptativeCodebookGain = ADD16(GACodebook[indexGa][0], GBCodebook[indexGb][0]);
+		*quantizedFixedCodebookGain = (word16_t)SHR(fixedCodebookGain(ADD16(GACodebook[indexGa][1], GBCodebook[indexGb][1]), predictedFixedCodebookGain), 1);
 	}
 
 	/* update the previous gain prediction error */

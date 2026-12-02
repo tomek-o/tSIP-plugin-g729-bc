@@ -1,0 +1,319 @@
+From 2eaa54130841d13997a6aae1c25fc8fbffd61e40 Mon Sep 17 00:00:00 2001
+From: Tomasz Ostrowski <tomasz.o.ostrowski@gmail.com>
+Date: Wed, 2 Dec 2026 12:38:05 +0100
+Subject: [PATCH 5/5] Fix 32-bit overflows in encoder, keep fixed codebook gain
+ in sync with decoder
+
+- gainQuantization: predicted fixed codebook gain was truncated to 16 bits
+  (Q4 value can exceed 32767), wrapping negative; encoder then used a
+  different fixed gain than the decoder and their states diverged. Keep it
+  on 32 bits, compute gains and error terms on 64 bits, limit quantized gain
+  to 16 bits (Q1).
+- decodeGains: fixed codebook gain product on 64 bits, saturated on 16 bits
+  instead of wrapping.
+- adaptativeCodebookSearch: pitch correlations on 64 bits (wrong pitch lag
+  on loud input).
+- fixedCodebookSearch: saturate target signal and pitch-sharpened impulse
+  response instead of wrapping (as ITU code).
+- LSPQuantization: codebook search error sums on 64 bits.
+Bitstream and decoded output are unchanged unless 32-bit values overflowed.
+---
+ src/LSPQuantization.c          | 32 ++++++++++++++++----------------
+ src/adaptativeCodebookSearch.c | 18 +++++++++++-------
+ src/decodeGains.c              |  3 ++-
+ src/fixedCodebookSearch.c      |  4 ++--
+ src/gainQuantization.c         | 32 ++++++++++++++++++++++++--------
+ 5 files changed, 55 insertions(+), 34 deletions(-)
+
+diff --git a/src/LSPQuantization.c b/src/LSPQuantization.c
+index db576c5..7be2a88 100644
+--- a/src/LSPQuantization.c
++++ b/src/LSPQuantization.c
+@@ -86,7 +86,7 @@ void noiseLSPQuantization(word16_t previousqLSF[MA_MAX_K][NB_LSP_COEFF], word16_
+ 	for (L0=0; L0<L0_RANGE; L0++) {
+ 		/* compute the target Vector (l) to be quantized as in spec 3.2.4 eq23 */
+ 		word16_t targetVector[NB_LSP_COEFF]; /* vector to be quantized in Q13 */
+-		word32_t meanSquareDiff = MAXINT32;
++		word64_t meanSquareDiff = MAXINT64; /* tSIP local fix: 64-bit error sums, 32-bit could overflow on loud input */
+ 		word16_t quantizedVector[NB_LSP_COEFF]; /* in Q13, the current state of quantized vector */
+ 
+ 		for (i=0; i<NB_LSP_COEFF; i++) {
+@@ -99,10 +99,10 @@ void noiseLSPQuantization(word16_t previousqLSF[MA_MAX_K][NB_LSP_COEFF], word16_
+ 
+ 		/* find closest match for predictionError (minimize mean square diff) in L1 subset codebook: 32 entries from L1 codebook */
+ 		for (i=0; i<NOISE_L1_RANGE; i++) {
+-			word32_t acc = 0;
++			word64_t acc = 0;
+ 			for (j=0; j<NB_LSP_COEFF; j++) {
+ 				word16_t difftargetVectorL1 = SATURATE(SUB32(targetVector[j], L1[L1SubsetIndex[i]][j]), MAXINT16);
+-				acc = MAC16_16(acc, difftargetVectorL1, difftargetVectorL1);
++				acc += (word64_t)MULT16_16(difftargetVectorL1, difftargetVectorL1);
+ 			}
+ 
+ 			if (acc<meanSquareDiff) {
+@@ -114,18 +114,18 @@ void noiseLSPQuantization(word16_t previousqLSF[MA_MAX_K][NB_LSP_COEFF], word16_
+ 		/* find the closest match in L2 subset wich will minimise the weighted sum of (targetVector - L1 result - L2)^2 */
+ 		/* using eq20, eq21 and eq23 in spec 3.2.4 -> l[i] - l^[i] = (wi - w^[i])/(1-SumMAPred[i]) but ITU code ignores this denominator */
+ 		/* works on the first five coefficients only */
+-		meanSquareDiff = MAXINT32;
++		meanSquareDiff = MAXINT64;
+ 		for (i=0; i<NOISE_L2_RANGE; i++) {
+-			word32_t acc = 0;
++			word64_t acc = 0;
+ 			for (j=0; j<NB_LSP_COEFF/2; j++) {
+ 				/* commented code : compute in the same way of the ITU code: ignore the denonimator and minimize (wi - w^[i])/(1-SumMAPred[i]) instead of (wi - w^[i]) square sum */
+ 				word16_t difftargetVectorL1L2 = SATURATE(MULT16_16_Q15(SUB32(SUB32(targetVector[j], L1[L1SubsetIndex[L1index[L0]]][j]), L2L3[L2SubsetIndex[i]][j]), noiseMAPredictorSum[L0][j]), MAXINT16); /* targetVector, L1 and L2L3 in Q13 -> result in Q13 */
+-				acc = MAC16_16(acc, difftargetVectorL1L2, MULT16_16_Q11(difftargetVectorL1L2, weights[j])); /* weights in Q11, diff in Q13 */
++				acc += (word64_t)difftargetVectorL1L2 * MULT16_16_Q11(difftargetVectorL1L2, weights[j]); /* weights in Q11, diff in Q13 */
+ 			}
+ 
+ 			for (j=NB_LSP_COEFF/2; j<NB_LSP_COEFF; j++) {
+ 				word16_t difftargetVectorL1L3 = SATURATE(MULT16_16_Q15(SUB32(SUB32(targetVector[j], L1[L1SubsetIndex[L1index[L0]]][j]), L2L3[L3SubsetIndex[i]][j]), noiseMAPredictorSum[L0][j]), MAXINT16); /* targetVector, L1 and L2L3 in Q13 -> result in Q13 */
+-				acc = MAC16_16(acc, difftargetVectorL1L3, MULT16_16_Q11(difftargetVectorL1L3, weights[j])); /* weights in Q11, diff in Q13 */
++				acc += (word64_t)difftargetVectorL1L3 * MULT16_16_Q11(difftargetVectorL1L3, weights[j]); /* weights in Q11, diff in Q13 */
+ 			}
+ 
+ 
+@@ -294,7 +294,7 @@ void LSPQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, w
+ 	for (L0=0; L0<L0_RANGE; L0++) {
+ 		/* compute the target Vector (l) to be quantized as in spec 3.2.4 eq23 */
+ 		word16_t targetVector[NB_LSP_COEFF]; /* vector to be quantized in Q13 */
+-		word32_t meanSquareDiff = MAXINT32;
++		word64_t meanSquareDiff = MAXINT64; /* tSIP local fix: 64-bit error sums, 32-bit could overflow on loud input */
+ 		word16_t quantizedVector[NB_LSP_COEFF]; /* in Q13, the current state of quantized vector */
+ 
+ 		for (i=0; i<NB_LSP_COEFF; i++) {
+@@ -307,10 +307,10 @@ void LSPQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, w
+ 
+ 		/* find closest match for predictionError (minimize mean square diff) in L1 codebook */
+ 		for (i=0; i<L1_RANGE; i++) {
+-			word32_t acc = 0;
++			word64_t acc = 0;
+ 			for (j=0; j<NB_LSP_COEFF; j++) {
+ 				word16_t difftargetVectorL1 = SATURATE(SUB32(targetVector[j], L1[i][j]), MAXINT16);
+-				acc = MAC16_16(acc, difftargetVectorL1, difftargetVectorL1);
++				acc += (word64_t)MULT16_16(difftargetVectorL1, difftargetVectorL1);
+ 			}
+ 
+ 			if (acc<meanSquareDiff) {
+@@ -322,14 +322,14 @@ void LSPQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, w
+ 		/* find the closest match in L2 wich will minimise the weighted sum of (targetVector - L1 result - L2)^2 */
+ 		/* using eq20, eq21 and eq23 in spec 3.2.4 -> l[i] - l^[i] = (wi - w^[i])/(1-SumMAPred[i]) but ITU code ignores this denominator */
+ 		/* works on the first five coefficients only */
+-		meanSquareDiff = MAXINT32;
++		meanSquareDiff = MAXINT64;
+ 		for (i=0; i<L2_RANGE; i++) {
+-			word32_t acc = 0;
++			word64_t acc = 0;
+ 			for (j=0; j<NB_LSP_COEFF/2; j++) {
+ 				/* commented code : compute in the same way of the ITU code: ignore the denonimator and minimize (wi - w^[i])/(1-SumMAPred[i]) instead of (wi - w^[i]) square sum */
+ 				//word16_t difftargetVectorL1L2 = SATURATE(SUB32(SUB32(targetVector[j], L1[L1index[L0]][j]), L2L3[i][j]), MAXINT16); /* targetVector, L1 and L2L3 in Q13 -> result in Q13 */
+ 				word16_t difftargetVectorL1L2 = SATURATE(MULT16_16_Q15(SUB32(SUB32(targetVector[j], L1[L1index[L0]][j]), L2L3[i][j]), MAPredictorSum[L0][j]), MAXINT16); /* targetVector, L1 and L2L3 in Q13 -> result in Q13 */
+-				acc = MAC16_16(acc, difftargetVectorL1L2, MULT16_16_Q11(difftargetVectorL1L2, weights[j])); /* weights in Q11, diff in Q13 */
++				acc += (word64_t)difftargetVectorL1L2 * MULT16_16_Q11(difftargetVectorL1L2, weights[j]); /* weights in Q11, diff in Q13 */
+ 			}
+ 
+ 			if (acc<meanSquareDiff) {
+@@ -341,14 +341,14 @@ void LSPQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, w
+ 		/* find the closest match in L3 wich will minimise the weighted sum of (targetVector - L1 result - L3)^2 */
+ 		/* using eq20, eq21 and eq23 in spec 3.2.4 -> l[i] - l^[i] = (wi - w^[i])/(1-SumMAPred[i]) but ITU code ignores this denominator */
+ 		/* works on the first five coefficients only */
+-		meanSquareDiff = MAXINT32;
++		meanSquareDiff = MAXINT64;
+ 		for (i=0; i<L2_RANGE; i++) {
+-			word32_t acc = 0;
++			word64_t acc = 0;
+ 			for (j=NB_LSP_COEFF/2; j<NB_LSP_COEFF; j++) {
+ 				/* commented code : compute in the same way of the ITU code: ignore the denonimator and minimize (wi - w^[i])/(1-SumMAPred[i]) instead of (wi - w^[i]) square sum */
+ 				//word16_t difftargetVectorL1L3 = SATURATE(SUB32(SUB32(targetVector[j], L1[L1index[L0]][j]), L2L3[i][j]), MAXINT16); /* targetVector, L1 and L2L3 in Q13 -> result in Q13 */
+ 				word16_t difftargetVectorL1L3 = SATURATE(MULT16_16_Q15(SUB32(SUB32(targetVector[j], L1[L1index[L0]][j]), L2L3[i][j]), MAPredictorSum[L0][j]), MAXINT16); /* targetVector, L1 and L2L3 in Q13 -> result in Q13 */
+-				acc = MAC16_16(acc, difftargetVectorL1L3, MULT16_16_Q11(difftargetVectorL1L3, weights[j])); /* weights in Q11, diff in Q13 */
++				acc += (word64_t)difftargetVectorL1L3 * MULT16_16_Q11(difftargetVectorL1L3, weights[j]); /* weights in Q11, diff in Q13 */
+ 			}
+ 
+ 			if (acc<meanSquareDiff) {
+diff --git a/src/adaptativeCodebookSearch.c b/src/adaptativeCodebookSearch.c
+index 94baf14..0cdafb1 100644
+--- a/src/adaptativeCodebookSearch.c
++++ b/src/adaptativeCodebookSearch.c
+@@ -53,21 +53,25 @@ void generateAdaptativeCodebookVector(word16_t excitationVector[], int16_t intPi
+ /*      -(i) subFrameIndex: 0 for the first subframe, 40 for the second      */
+ /*                                                                           */
+ /*****************************************************************************/
++/* tSIP local fix: correlations accumulated on 64 bits, 32-bit sums could overflow on loud input */
++/* (undefined behavior, wrong pitch delay); result is identical to MAC16_32_Q12 when it does not overflow */
++#define MAC16_32_Q12_64(c,a,b) ((c) + (((word64_t)(a)*(word64_t)(b))>>12))
++
+ void adaptativeCodebookSearch(word16_t excitationVector[], int16_t *intPitchDelayMin, int16_t *intPitchDelayMax, word16_t impulseResponse[], word16_t targetSignal[],
+ 				int16_t *intPitchDelay, int16_t *fracPitchDelay, uint16_t *pitchDelayCodeword,  uint16_t subFrameIndex)
+ {
+ 	int i,j;
+ 	word32_t backwardFilteredTargetSignal[L_SUBFRAME];
+-	word32_t correlationMax = MININT32;
++	word64_t correlationMax = -MAXINT64;
+ 
+ 	/* compute the backward Filtered Target Signal as specified in A.3.7: correlation of target signal and impulse response */
+ 	correlateVectors(targetSignal, impulseResponse, backwardFilteredTargetSignal); /* targetSignal in Q0, impulseResponse in Q12 ->  backwardFilteredTargetSignal in Q12 */
+ 	
+ 	/* maximise the sum as in spec A.3.7, eq A.7 */
+ 	for (i=*intPitchDelayMin; i<=*intPitchDelayMax; i++) {
+-		word32_t correlation = 0;
++		word64_t correlation = 0;
+ 		for (j=0; j<L_SUBFRAME; j++) {
+-			correlation = MAC16_32_Q12(correlation, excitationVector[j-i], backwardFilteredTargetSignal[j]);
++			correlation = MAC16_32_Q12_64(correlation, excitationVector[j-i], backwardFilteredTargetSignal[j]);
+ 		}
+ 
+ 		if (correlation>correlationMax) {
+@@ -85,12 +89,12 @@ void adaptativeCodebookSearch(word16_t excitationVector[], int16_t *intPitchDela
+ 	if (!(subFrameIndex==0 && *intPitchDelay>=85)) {
+ 		/* compute the fracPitchDelay*/
+ 		word16_t adaptativeCodebookVector[L_SUBFRAME]; /* as the adaptativeCodebookVector is computed in the excitation vector, use this buffer to backup the one giving the highest numerator */
+-		word32_t correlation=0;
++		word64_t correlation=0;
+ 		/* search the fractionnal part to get the best correlation */
+ 		/* we already have in excitationVector for fracPitchDelay = 0 the adaptativeCodebookVector (see specA.3.7) */
+ 		correlationMax = 0;
+ 		for (i=0; i<L_SUBFRAME; i++) {
+-			correlationMax = MAC16_32_Q12(correlationMax, excitationVector[i], backwardFilteredTargetSignal[i]);
++			correlationMax = MAC16_32_Q12_64(correlationMax, excitationVector[i], backwardFilteredTargetSignal[i]);
+ 		}
+ 		/* backup the adaptativeCodebookVector */
+ 		memcpy(adaptativeCodebookVector, excitationVector, L_SUBFRAME*sizeof(word16_t));
+@@ -98,7 +102,7 @@ void adaptativeCodebookSearch(word16_t excitationVector[], int16_t *intPitchDela
+ 		/* Fractionnal part = -1 */
+ 		generateAdaptativeCodebookVector(excitationVector, *intPitchDelay, -1);
+ 		for (i=0; i<L_SUBFRAME; i++) {
+-			correlation = MAC16_32_Q12(correlation, excitationVector[i], backwardFilteredTargetSignal[i]);
++			correlation = MAC16_32_Q12_64(correlation, excitationVector[i], backwardFilteredTargetSignal[i]);
+ 		}
+ 		if (correlation>correlationMax) { /* fractional part at -1 gives higher correlation */
+ 			*fracPitchDelay=-1;
+@@ -111,7 +115,7 @@ void adaptativeCodebookSearch(word16_t excitationVector[], int16_t *intPitchDela
+ 		generateAdaptativeCodebookVector(excitationVector, *intPitchDelay, 1);
+ 		correlation=0;
+ 		for (i=0; i<L_SUBFRAME; i++) {
+-			correlation = MAC16_32_Q12(correlation, excitationVector[i], backwardFilteredTargetSignal[i]);
++			correlation = MAC16_32_Q12_64(correlation, excitationVector[i], backwardFilteredTargetSignal[i]);
+ 		}
+ 		if (correlation>correlationMax) { /* fractional part at -1 gives higher correlation */
+ 			*fracPitchDelay=1;
+diff --git a/src/decodeGains.c b/src/decodeGains.c
+index 5257f7b..4bbbeab 100644
+--- a/src/decodeGains.c
++++ b/src/decodeGains.c
+@@ -106,7 +106,8 @@ void decodeGains (bcg729DecoderChannelContextStruct *decoderChannelContext, uint
+ 	fixedCodebookGainCorrectionFactor = ADD16(GACodebook[GA][1], GBCodebook[GB][1]); /* result in Q3.12 (range [0.185, 5.05])*/
+ 
+ 	/* compute fixedCodebookGain according to eq74 */
+-	*fixedCodebookGain = (word16_t)PSHR(MULT16_32_Q12(fixedCodebookGainCorrectionFactor, predictedFixedCodebookGain), 15); /* Q11.16*Q3.12 -> Q14.16, shift by 15 to get a Q14.1 which fits on 16 bits */
++	/* tSIP local fix: product on 64 bits and result saturated on 16 bits instead of overflowing/wrapping (identical result when it fits) */
++	*fixedCodebookGain = (word16_t)SATURATE(((MULT32_32(fixedCodebookGainCorrectionFactor, predictedFixedCodebookGain)>>12) + 16384)>>15, MAXINT16); /* Q11.16*Q3.12 -> Q14.16, shift by 15 to get a Q14.1 which fits on 16 bits */
+ 	
+ 	/* use eq72 to compute current prediction error in order to update the previousGainPredictionError array */
+ 	computeGainPredictionError(fixedCodebookGainCorrectionFactor, decoderChannelContext->previousGainPredictionError);
+diff --git a/src/fixedCodebookSearch.c b/src/fixedCodebookSearch.c
+index f66c20b..205482f 100644
+--- a/src/fixedCodebookSearch.c
++++ b/src/fixedCodebookSearch.c
+@@ -72,12 +72,12 @@ void fixedCodebookSearch(word16_t targetSignal[], word16_t impulseResponse[], in
+ 
+ 	/* compute the target signal for fixed codebook spec 3.8.1 eq50 : fixedCodebookTargetSignal[i] = targetSignal[i] - (adaptativeCodebookGain * filteredAdaptativeCodebookVector[i]) */
+ 	for (i=0; i<L_SUBFRAME; i++) {
+-		fixedCodebookTargetSignal[i] = MSU16_16_Q14(targetSignal[i], filteredAdaptativeCodebookVector[i], adaptativeCodebookGain); /* adaptativeCodebookGain in Q14, other values in Q0 */
++		fixedCodebookTargetSignal[i] = (word16_t)SATURATE(MSU16_16_Q14(targetSignal[i], filteredAdaptativeCodebookVector[i], adaptativeCodebookGain), MAXINT16); /* adaptativeCodebookGain in Q14, other values in Q0; tSIP local fix: saturate instead of wrapping, as ITU code */
+ 	}
+ 
+ 	/* update impulse vector as in spec 3.8 eq49 */
+ 	for (i=intPitchDelay; i<L_SUBFRAME; i++) {
+-		impulseResponse[i] = MAC16_16_Q14(impulseResponse[i], impulseResponse[i-intPitchDelay], lastQuantizedAdaptativeCodebookGain); /* h[n] = h[n] + β*h[n-T], impulseResponse in Q12, lastQuantizedAdaptativeCodebookGain in Q14 */
++		impulseResponse[i] = (word16_t)SATURATE(MAC16_16_Q14(impulseResponse[i], impulseResponse[i-intPitchDelay], lastQuantizedAdaptativeCodebookGain), MAXINT16); /* tSIP local fix: saturate */ /* h[n] = h[n] + β*h[n-T], impulseResponse in Q12, lastQuantizedAdaptativeCodebookGain in Q14 */
+ 	}
+ 
+ 	/* compute the correlation signal as in spec 3.8.1 eq52 */
+diff --git a/src/gainQuantization.c b/src/gainQuantization.c
+index fd649e3..fefcfc7 100644
+--- a/src/gainQuantization.c
++++ b/src/gainQuantization.c
+@@ -51,6 +51,22 @@ void initGainQuantization(bcg729EncoderChannelContextStruct *encoderChannelConte
+ /*      -(o) gainCodebookStage2 : GB parameter value (4 bits)                */
+ /*                                                                           */
+ /*****************************************************************************/
++/*****************************************************************************/
++/* tSIP local fix: fixedCodebookGain : gamma * predicted gain on 64 bits     */
++/*    predicted gain is kept on 32 bits (in Q4 it can exceed 16 bits, it was */
++/*    truncated, encoder and decoder then diverged), result in Q2 limited so */
++/*    that the quantized gain in Q1 fits 16 bits (saturated in decoder too)  */
++/*    identical to MULT16_16_Q14(gamma, predicted) when it does not overflow */
++/*****************************************************************************/
++static word32_t fixedCodebookGain(word16_t gamma, word32_t predictedFixedCodebookGain)
++{
++	word64_t gc = MULT32_32(gamma, predictedFixedCodebookGain)>>14; /* gamma in Q12, predicted gain in Q4 -> Q2 */
++	if (gc > 2*MAXINT16+1) {
++		gc = 2*MAXINT16+1;
++	}
++	return (word32_t)gc;
++}
++
+ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext, word16_t targetSignal[], word16_t filteredAdaptativeCodebookVector[], word16_t convolvedFixedCodebookVector[], word16_t fixedCodebookVector[], word64_t xy64, word64_t yy64,
+ 					word16_t *quantizedAdaptativeCodebookGain, word16_t *quantizedFixedCodebookGain, uint16_t *gainCodebookStage1, uint16_t *gainCodebookStage2, uint8_t tamingFlag)
+ {
+@@ -65,7 +81,7 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext,
+ 	uint16_t currentNormalization;
+ 	word32_t bestAdaptativeCodebookGain, bestFixedCodebookGain;
+ 	word64_t denominator;
+-	word16_t predictedFixedCodebookGain;
++	word32_t predictedFixedCodebookGain; /* tSIP local fix: 32 bits */
+ 	uint16_t indexBaseGa=0;
+ 	uint16_t indexBaseGb=0;
+ 	uint16_t indexGa=0, indexGb=0;
+@@ -176,12 +192,12 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext,
+ 	}
+ 
+ 	/*** Compute the predicted gain as in spec 3.9.1 eq71 in Q6 ***/
+-	predictedFixedCodebookGain = (word16_t)(SHR32(MACodeGainPrediction(encoderChannelContext->previousGainPredictionError, fixedCodebookVector), 12)); /* in Q16 -> Q4 range [3,1830] */
++	predictedFixedCodebookGain = (SHR32(MACodeGainPrediction(encoderChannelContext->previousGainPredictionError, fixedCodebookVector), 12)); /* in Q16 -> Q4 range [3,1830] */
+ 
+ 	/***  preselection spec 3.9.2 ***/
+ 	/* Note: spec just says to select the best 50% of each vector, ITU code go through magical constant computation to select the begining of a continuous range */
+ 	/* much more simple here : vector are ordened in growing order so just select 2 (4 for Gb) indexes before the first value to be superior to the best gain previously computed */
+-	while (indexBaseGa<6 && bestFixedCodebookGain>(MULT16_16_Q14(GACodebook[indexBaseGa][1],predictedFixedCodebookGain))) { /* bestFixedCodebookGain> in Q2, GACodebook in Q12 *predictedFixedCodebookGain in Q4 -> Q16-14 */
++	while (indexBaseGa<6 && bestFixedCodebookGain>(fixedCodebookGain(GACodebook[indexBaseGa][1],predictedFixedCodebookGain))) { /* bestFixedCodebookGain> in Q2, GACodebook in Q12 *predictedFixedCodebookGain in Q4 -> Q16-14 */
+ 		indexBaseGa++;
+ 	}
+ 	if (indexBaseGa>0) indexBaseGa--;
+@@ -204,7 +220,7 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext,
+ 			/* compute gamma->gc and gp */
+ 			word16_t gp =  ADD16(GACodebook[i+indexBaseGa][0], GBCodebook[j+indexBaseGb][0]); /* result in Q14 */
+ 			word16_t gamma =  ADD16(GACodebook[i+indexBaseGa][1], GBCodebook[j+indexBaseGb][1]); /* result in Q3.12 (range [0.185, 5.05])*/
+-			word32_t gc = MULT16_16_Q14(gamma, predictedFixedCodebookGain); /* gamma in Q12, predictedFixedCodebookGain in Q4 -> Q16 -14 -> Q2 */
++			word32_t gc = fixedCodebookGain(gamma, predictedFixedCodebookGain); /* gamma in Q12, predictedFixedCodebookGain in Q4 -> Q16 -14 -> Q2 */
+ 
+ 			/* taming procedure of the ITU code: no pitch gain of 1 or more */
+ 			if (tamingFlag == 1 && gp >= O9999_IN_Q14) {
+@@ -213,10 +229,10 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext,
+ 			
+ 			/* compute E as in eq63 (first term excluded) */
+ 			word64_t acc = MULT32_32(MULT16_16(gp, gp), yy); /* acc = gp^2*yy  gp in Q14, yy in Q0 -> acc in Q28 */
+-			acc = MAC64(acc, MULT16_16(gc, gc), zz); /* gc in Q2, zz in Q24 -> acc in Q28, note gc is on 32 bits but in a range making gc^2 fitting on 32 bits */
++			acc = MAC64(acc, MULT32_32(gc, gc), zz); /* gc in Q2, zz in Q24 -> acc in Q28; tSIP local fix: gc^2 on 64 bits */
+ 			acc = MAC64(acc, SHL32((word32_t)gp, 14), xy); /* gp in Q14 shifted to Q28, xy in Q0 -> acc in Q28 */
+-			acc = MAC64(acc, SHL32(gc, 14), xz); /* gc in Q2 shifted to Q16, xz in Q12 -> acc in Q28 */
+-			acc = MAC64(acc, MULT16_16(gp,gc), yz); /* gp in Q14, gc in Q2 yz in Q12 -> acc in Q28 */
++			acc = MAC64(acc, MULT32_32(gc, 16384), xz); /* tSIP local fix: on 64 bits */ /* gc in Q2 shifted to Q16, xz in Q12 -> acc in Q28 */
++			acc = MAC64(acc, MULT32_32(gp,gc), yz); /* tSIP local fix: on 64 bits */ /* gp in Q14, gc in Q2 yz in Q12 -> acc in Q28 */
+ 			
+ 			if (acc<distanceMin) {
+ 				distanceMin = acc;
+@@ -233,7 +249,7 @@ void gainQuantization(bcg729EncoderChannelContextStruct *encoderChannelContext,
+ 		indexGa = indexBaseGa;
+ 		indexGb = indexBaseGb;
+ 		*quantizedAdaptativeCodebookGain = ADD16(GACodebook[indexGa][0], GBCodebook[indexGb][0]);
+-		*quantizedFixedCodebookGain = (word16_t)SHR(MULT16_16_Q14(ADD16(GACodebook[indexGa][1], GBCodebook[indexGb][1]), predictedFixedCodebookGain), 1);
++		*quantizedFixedCodebookGain = (word16_t)SHR(fixedCodebookGain(ADD16(GACodebook[indexGa][1], GBCodebook[indexGb][1]), predictedFixedCodebookGain), 1);
+ 	}
+ 
+ 	/* update the previous gain prediction error */
+-- 
+2.43.0
+

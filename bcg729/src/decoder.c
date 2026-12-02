@@ -40,6 +40,21 @@
 static const word16_t previousqLSPInitialValues[NB_LSP_COEFF] = {30000, 26000, 21000, 15000, 8000, 0, -8000,-15000,-21000,-26000}; /* in Q0.15 the initials values for the previous qLSP buffer */
 
 /*****************************************************************************/
+/* scaleDownExcitationVector : divide the past and current excitation by 4,  */
+/*    as the ITU code does when the LP synthesis filter overflowed           */
+/*    parameters:                                                            */
+/*      -(i/o) excitationVector: L_PAST_EXCITATION + L_FRAME values in Q0    */
+/*                                                                           */
+/*****************************************************************************/
+static void scaleDownExcitationVector(word16_t excitationVector[])
+{
+	int i;
+	for (i=0; i<L_PAST_EXCITATION + L_FRAME; i++) {
+		excitationVector[i] = SHR(excitationVector[i], 2);
+	}
+}
+
+/*****************************************************************************/
 /* initBcg729DecoderChannel : create context structure and initialise it     */
 /*    return value :                                                         */
 /*      - the decoder channel context data                                   */
@@ -120,6 +135,17 @@ void bcg729Decoder(bcg729DecoderChannelContextStruct *decoderChannelContext, con
 	int parametersIndex = 4; /* this is used to select the right parameter according to the subframe currently computed, start pointing to P1 */
 	int LPCoefficientsIndex = 0; /* this is used to select the right LP Coefficients according to the subframe currently computed */
 
+	/* tSIP local fix for CVE-2026-71980 (bcg729 issue #23): make sure the bitstream holds at least the number of bytes */
+	/* read by the selected decoding branch: 10 for an active frame, 2 for a G.729B SID frame, 1 for a RFC3389 CN payload */
+	/* if it is too short, do not read it and process the frame as an erased one */
+	if (bitStream!=NULL) {
+		uint8_t requiredLength = (SIDFrameFlag == 0) ? 10 : ((rfc3389PayloadFlag) ? 1 : 2);
+		if (bitStreamLength < requiredLength) {
+			bitStream = NULL;
+			frameErasureFlag = 1;
+		}
+	}
+
 	/*** parse the bitstream and get all parameter into an array as in spec 4 - Table 8 ***/
 	/* parameters buffer mapping : */
 	/* 0 -> L0 (1 bit)             */
@@ -170,10 +196,12 @@ void bcg729Decoder(bcg729DecoderChannelContextStruct *decoderChannelContext, con
 		for (subframeIndex=0; subframeIndex<L_FRAME; subframeIndex+=L_SUBFRAME) {
 			/* reconstruct speech using LP synthesis filter spec 4.1.6 eq77 */
 			/* excitationVector in Q0, LP in Q12, recontructedSpeech in Q0 -> +NB_LSP_COEFF on the index of this one because the first NB_LSP_COEFF elements store the previous frame filter output */
-			LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
-
-			/* NOTE: ITU code check for overflow after LP Synthesis Filter computation and if it happened, divide excitation buffer by 2 and recompute the LP Synthesis Filter */
-			/*	here, possible overflows are managed directly inside the Filter by saturation at MAXINT16 on each result */
+			if (LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) )) {
+				/* in case of overflow in the synthesis, as the ITU code does: scale down the whole excitation buffer by 4 and redo the synthesis */
+				/* saturating the output instead feeds the saturated samples back into the filter, which can then stay saturated for as long as the input is stationary */
+				scaleDownExcitationVector(decoderChannelContext->excitationVector);
+				LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
+			}
 
 			/* postFilter */
 			postFilter(decoderChannelContext, &(LP[LPCoefficientsIndex]), /* select the LP coefficients for this subframe, use last frame intPitchDelay */
@@ -281,10 +309,12 @@ void bcg729Decoder(bcg729DecoderChannelContextStruct *decoderChannelContext, con
 
 		/* reconstruct speech using LP synthesis filter spec 4.1.6 eq77 */
 		/* excitationVector in Q0, LP in Q12, recontructedSpeech in Q0 -> +NB_LSP_COEFF on the index of this one because the first NB_LSP_COEFF elements store the previous frame filter output */
-		LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
-
-		/* NOTE: ITU code check for overflow after LP Synthesis Filter computation and if it happened, divide excitation buffer by 2 and recompute the LP Synthesis Filter */
-		/*	here, possible overflows are managed directly inside the Filter by saturation at MAXINT16 on each result */ 
+		if (LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) )) {
+			/* in case of overflow in the synthesis, as the ITU code does: scale down the whole excitation buffer by 4 and redo the synthesis */
+			/* saturating the output instead feeds the saturated samples back into the filter, which can then stay saturated for as long as the input is stationary */
+			scaleDownExcitationVector(decoderChannelContext->excitationVector);
+			LPSynthesisFilter(&(decoderChannelContext->excitationVector[L_PAST_EXCITATION + subframeIndex]), &(LP[LPCoefficientsIndex]), &(decoderChannelContext->reconstructedSpeech[NB_LSP_COEFF+subframeIndex]) );
+		}
 
 		/* postFilter */
 		postFilter(decoderChannelContext, &(LP[LPCoefficientsIndex]), /* select the LP coefficients for this subframe */

@@ -72,6 +72,7 @@ void postFilter(bcg729DecoderChannelContextStruct *decoderChannelContext, word16
 	word16_t LPGammaDCoefficients[NB_LSP_COEFF]; /* in Q12 */
 	word16_t hf[22]; /* the truncated impulse response to short term filter Hf in Q12 */
 	word32_t rh1;
+	word64_t rh1_64;
 	word16_t tiltCompensatedSignal[L_SUBFRAME]; /* in Q0 */
 	word16_t gainScalingFactor; /* in Q12 */
 	uword32_t shortTermFilteredResidualSignalSquareSum = 0;
@@ -236,26 +237,40 @@ void postFilter(bcg729DecoderChannelContextStruct *decoderChannelContext, word16
 	/* hf is then used to compute k'1 spec 4.2.3 eq87: k'1 = -rh1/rh0 */
 	/* rh0 = ∑[i:0..21]hf[i]*hf[i] */
 	/* rh1 = ∑[i:0..20]hf[i]*hf[i+1] */
-	rh1 = MULT16_16(hf[0], hf[1]);
+	/* tSIP local fix: rh1 and rh0 are accumulated on 64 bits, with saturated hf they could overflow 32 bits */
+	/* (undefined behavior, wrapped rh0 could lead to wrong gain or division by 0) */
+	rh1_64 = MULT16_16(hf[0], hf[1]);
 	for (i=1; i<21; i++) {
-		rh1 = MAC16_16(rh1, hf[i], hf[i+1]); /* rh1 in Q24 */
+		rh1_64 += MULT16_16(hf[i], hf[i+1]); /* rh1 in Q24 */
 	}
 
 	/* tiltCompensationGain is set to 0 if k'1>0 -> rh1<0 (as rh0 is always>0) */
-	if (rh1<0) { /* tiltCompensationGain = 0 -> no gain filter is off, just copy the input */
+	if (rh1_64<0) { /* tiltCompensationGain = 0 -> no gain filter is off, just copy the input */
 		memcpy(tiltCompensatedSignal, decoderChannelContext->longTermFilteredResidualSignal, L_SUBFRAME*sizeof(word16_t));
 	} else { /*compute tiltCompensationGain = k'1*γt */
 		word16_t tiltCompensationGain;
-		word32_t rh0 = MULT16_16(hf[0], hf[0]);
+		word32_t rh0;
+		word64_t rh0_64 = MULT16_16(hf[0], hf[0]);
 		for (i=1; i<22; i++) {
-			rh0 = MAC16_16(rh0, hf[i], hf[i]); /* rh0 in Q24 */
+			rh0_64 += MULT16_16(hf[i], hf[i]); /* rh0 in Q24 */
 		}
+		/* rh0 >= rh1 >= 0: if rh0 does not fit on 32 bits (with PSHR rounding margin), scale both down keeping their ratio */
+		while (rh0_64 > MAXINT32 - 2048) {
+			rh0_64 >>= 1;
+			rh1_64 >>= 1;
+		}
+		rh0 = (word32_t)rh0_64;
+		rh1 = (word32_t)rh1_64;
 		rh1 = MULT16_32_Q15(GAMMA_T, rh1); /* GAMMA_T in Q15, rh1 in Q24*/
-		tiltCompensationGain = (word16_t)SATURATE((word32_t)(DIV32(rh1,PSHR(rh0,12))), MAXINT16); /* rh1 in Q24, PSHR(rh0,12) in Q12 -> tiltCompensationGain in Q12 */
+		if (PSHR(rh0,12) > 0) { /* tSIP local fix: avoid division by 0 */
+			tiltCompensationGain = (word16_t)SATURATE((word32_t)(DIV32(rh1,PSHR(rh0,12))), MAXINT16); /* rh1 in Q24, PSHR(rh0,12) in Q12 -> tiltCompensationGain in Q12 */
+		} else {
+			tiltCompensationGain = 0;
+		}
 		
 		/* compute filter Ht (spec A.4.2.3 eqA14) = 1 + gain*z(-1) */
 		for (i=0; i<L_SUBFRAME; i++) {
-			tiltCompensatedSignal[i] = MSU16_16_Q12(decoderChannelContext->longTermFilteredResidualSignal[i], tiltCompensationGain, decoderChannelContext->longTermFilteredResidualSignal[i-1]);
+			tiltCompensatedSignal[i] = (word16_t)SATURATE(MSU16_16_Q12(decoderChannelContext->longTermFilteredResidualSignal[i], tiltCompensationGain, decoderChannelContext->longTermFilteredResidualSignal[i-1]), MAXINT16); /* tSIP local fix: saturate instead of wrapping */
 		}
 	}
 	/* update memory word of longTermFilteredResidualSignal for next subframe */
@@ -329,7 +344,7 @@ void postFilter(bcg729DecoderChannelContextStruct *decoderChannelContext, word16
 		currentAdaptativeGain = decoderChannelContext->previousAdaptativeGain;
 		for (i=0; i<L_SUBFRAME; i++) {
 			currentAdaptativeGain = ADD16(gainScalingFactor, MULT16_16_P15(currentAdaptativeGain, 29491)); /* 29492 = 0.9 in Q15, result in Q12 */
-			postFilteredSignal[i] = MULT16_16_Q12(currentAdaptativeGain, decoderChannelContext->shortTermFilteredResidualSignal[i]);
+			postFilteredSignal[i] = (word16_t)SATURATE(MULT16_16_Q12(currentAdaptativeGain, decoderChannelContext->shortTermFilteredResidualSignal[i]), MAXINT16); /* tSIP local fix: saturate instead of wrapping, as ITU code */
 		}
 		decoderChannelContext->previousAdaptativeGain = currentAdaptativeGain;
 	}

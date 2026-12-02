@@ -72,12 +72,12 @@ void fixedCodebookSearch(word16_t targetSignal[], word16_t impulseResponse[], in
 
 	/* compute the target signal for fixed codebook spec 3.8.1 eq50 : fixedCodebookTargetSignal[i] = targetSignal[i] - (adaptativeCodebookGain * filteredAdaptativeCodebookVector[i]) */
 	for (i=0; i<L_SUBFRAME; i++) {
-		fixedCodebookTargetSignal[i] = MSU16_16_Q14(targetSignal[i], filteredAdaptativeCodebookVector[i], adaptativeCodebookGain); /* adaptativeCodebookGain in Q14, other values in Q0 */
+		fixedCodebookTargetSignal[i] = (word16_t)SATURATE(MSU16_16_Q14(targetSignal[i], filteredAdaptativeCodebookVector[i], adaptativeCodebookGain), MAXINT16); /* adaptativeCodebookGain in Q14, other values in Q0; tSIP local fix: saturate instead of wrapping, as ITU code */
 	}
 
 	/* update impulse vector as in spec 3.8 eq49 */
 	for (i=intPitchDelay; i<L_SUBFRAME; i++) {
-		impulseResponse[i] = MAC16_16_Q14(impulseResponse[i], impulseResponse[i-intPitchDelay], lastQuantizedAdaptativeCodebookGain); /* h[n] = h[n] + β*h[n-T], impulseResponse in Q12, lastQuantizedAdaptativeCodebookGain in Q14 */
+		impulseResponse[i] = (word16_t)SATURATE(MAC16_16_Q14(impulseResponse[i], impulseResponse[i-intPitchDelay], lastQuantizedAdaptativeCodebookGain), MAXINT16); /* tSIP local fix: saturate */ /* h[n] = h[n] + β*h[n-T], impulseResponse in Q12, lastQuantizedAdaptativeCodebookGain in Q14 */
 	}
 
 	/* compute the correlation signal as in spec 3.8.1 eq52 */
